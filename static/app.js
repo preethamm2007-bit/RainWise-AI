@@ -1,7 +1,7 @@
 const $=s=>document.querySelector(s);const $$=s=>[...document.querySelectorAll(s)];
 const form=$('#assessmentForm');let rainfallVerified=false,map=null,marker=null;
 function values(){return $$('#monthsGrid input').map(x=>Number(x.value)||0)}
-function setRain(vals,verified=false){$$('#monthsGrid input').forEach((x,i)=>x.value=verified?(vals[i]??''):'' );rainfallVerified=verified;$$('#rainfallBadge').textContent=verified?'Historical data loaded':'Historical data required';$$('#rainfallBadge').className='badge '+(verified?'success':'warning');updateAnnual()}
+function setRain(vals,verified=false){$$('#monthsGrid input').forEach((x,i)=>x.value=verified?(vals[i]??''):'' );rainfallVerified=verified;$('#rainfallBadge').textContent=verified?'Historical data loaded':'Historical data required';$$('#rainfallBadge').className='badge '+(verified?'success':'warning');updateAnnual()}
 function updateAnnual(){$('#annualRain').textContent=rainfallVerified?values().reduce((a,b)=>a+b,0).toLocaleString('en-IN')+' mm':'—'}
 $$('#monthsGrid input').forEach(x=>x.addEventListener('input',()=>{rainfallVerified=false;$('#rainfallBadge').textContent='User-edited / unverified';$('#rainfallBadge').className='badge warning';updateAnnual()}));
 $('#location').addEventListener('change',()=>{setRain([],false);$('#rainfallStatus').textContent='Location changed. Fetch historical rainfall for the selected coordinates.'});
