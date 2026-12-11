@@ -245,12 +245,14 @@ def csp_options(
 ):
 
     feasible = []
+    evaluated = 0
 
     rejected = {
-        k: 0 for k in [
-            'budget', 'space', 'soil / recharge',
-            'storage / demand', 'other'
-        ]
+        'budget': 0,
+        'space': 0,
+        'soil / recharge': 0,
+        'storage / demand': 0,
+        'other': 0
     }
 
     annual_demand = demand_daily * 365
@@ -300,7 +302,7 @@ def csp_options(
     for method in METHODS:
         for tank in TANKS:
             for filt in FILTERS:
-
+                evaluated += 1
                 cost = method['base'] + filt['cost'] + tank * 2.8
 
                 footprint = (
@@ -417,7 +419,18 @@ def csp_options(
 
     feasible.sort(key=lambda x: x['score'], reverse=True)
 
-    return feasible, rejected, target
+    rejected_total = sum(rejected.values())
+    # Each candidate is counted once as feasible or rejected. A candidate
+    # failing multiple constraints contributes to each relevant reason count.
+    trace = {
+        'evaluated': evaluated,
+        'feasible': len(feasible),
+        'rejected_total': sum(
+            1 for method in METHODS for tank in TANKS for filt in FILTERS
+        ) - len(feasible),
+        'reasons': rejected
+    }
+    return feasible, rejected, target, trace
 
 
 # --------------------------------------------------
@@ -771,7 +784,7 @@ def analyze():
         if demand else 0
     )
 
-    options, rejected, target = csp_options(
+    options, rejected, target, csp_trace = csp_options(
         budget,
         space,
         annual_yield,
@@ -832,6 +845,7 @@ def analyze():
         'options': options[:12],
         'total_feasible': len(options),
         'rejected_by_constraint': rejected,
+        'csp_trace': csp_trace,
 
         'status': (
             'Feasible options found'
