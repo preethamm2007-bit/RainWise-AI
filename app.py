@@ -216,7 +216,7 @@ def monthly_rainfall(lat, lon):
         nasa_years[month - 1] += 1
 
     if not all(nasa_years):
-        raise ValueError(
+        raise RuntimeError(
             'Both historical sources returned incomplete data. '
             f'Open-Meteo: {open_meteo_error}'
         )
