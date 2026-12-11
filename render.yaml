@@ -1,17 +1,14 @@
+
 services:
   - type: web
     name: rainwise-ai
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --workers 2 --threads 4 --timeout 60
+    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 60
     healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: DB_PATH
-        value: /var/data/rainwise.db
-    disk:
-      name: rainwise-data
-      mountPath: /var/data
-      sizeGB: 1
+        value: /tmp/rainwise.db
