@@ -3,7 +3,6 @@ from flask import Flask, render_template, request, jsonify
 import sqlite3
 import json
 import os
-import math
 import time
 import urllib.request
 import urllib.parse
@@ -18,8 +17,6 @@ DB_PATH = os.environ.get(
     os.path.join(os.path.dirname(__file__), 'rainwise.db')
 )
 
-# Fallback monthly climatology values (mm/month).
-# These are DEMO assumptions, not measured live data.
 DEMO_RAINFALL = {
     'Bengaluru': [2, 7, 18, 48, 108, 108, 113, 137, 187, 168, 48, 11],
     'Chennai': [25, 12, 14, 22, 45, 55, 102, 140, 160, 280, 350, 140],
@@ -42,8 +39,6 @@ MONTHS = [
     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
 ]
 
-# Indicative demonstration costs in INR.
-# Replace with local quotations before real installation.
 METHODS = [
     {
         'name': 'Rooftop storage',
@@ -125,10 +120,6 @@ def init_db():
 # --------------------------------------------------
 
 def monthly_rainfall(lat, lon):
-    """
-    Fetch historical daily precipitation from Open-Meteo
-    and calculate average monthly rainfall totals.
-    """
 
     end = date.today() - timedelta(days=6)
     start = end - timedelta(days=365 * 5)
@@ -146,9 +137,7 @@ def monthly_rainfall(lat, lon):
 
     req = urllib.request.Request(
         url,
-        headers={
-            'User-Agent': 'RainWiseAI/2.0 (educational prototype)'
-        }
+        headers={'User-Agent': 'RainWiseAI/3.0'}
     )
 
     with urllib.request.urlopen(req, timeout=8) as r:
@@ -157,20 +146,21 @@ def monthly_rainfall(lat, lon):
     dates = data.get('daily', {}).get('time', [])
     vals = data.get('daily', {}).get('precipitation_sum', [])
 
-    sums = [0.0] * 12
-    years = [0] * 12
     buckets = {}
 
-    for ds, v in zip(dates, vals):
-        if v is None:
+    for ds, value in zip(dates, vals):
+        if value is None:
             continue
 
         y, m = map(int, ds[:7].split('-'))
         buckets.setdefault((y, m), 0.0)
-        buckets[(y, m)] += float(v)
+        buckets[(y, m)] += float(value)
 
-    for (y, m), v in buckets.items():
-        sums[m - 1] += v
+    sums = [0.0] * 12
+    years = [0] * 12
+
+    for (y, m), value in buckets.items():
+        sums[m - 1] += value
         years[m - 1] += 1
 
     if not all(years):
@@ -183,12 +173,10 @@ def monthly_rainfall(lat, lon):
 
     year_count = len(set(y for y, m in buckets))
 
-    source = (
-        'Open-Meteo historical archive: average monthly '
-        f'totals across {year_count} available years'
+    return monthly, (
+        f'Open-Meteo historical archive: average monthly totals '
+        f'across {year_count} available years'
     )
-
-    return monthly, source
 
 
 # --------------------------------------------------
@@ -196,31 +184,16 @@ def monthly_rainfall(lat, lon):
 # --------------------------------------------------
 
 def csp_options(
-    budget,
-    space,
-    harvest,
-    monthly,
-    soil,
-    gw_depth,
-    infiltration,
-    demand_daily,
-    tariff,
-    water_fraction
+    budget, space, harvest, monthly, soil,
+    gw_depth, infiltration, demand_daily, tariff, water_fraction
 ):
-    """
-    Enumerate feasible method/tank/filter combinations.
-    Compare storage, recharge and combined strategies.
-    """
 
     feasible = []
 
     rejected = {
         k: 0 for k in [
-            'budget',
-            'space',
-            'soil / recharge',
-            'storage / demand',
-            'other'
+            'budget', 'space', 'soil / recharge',
+            'storage / demand', 'other'
         ]
     }
 
@@ -228,11 +201,7 @@ def csp_options(
 
     target = max(
         500,
-        min(
-            10000,
-            demand_daily * 30,
-            max(500, harvest * 0.20)
-        )
+        min(10000, demand_daily * 30, max(500, harvest * 0.20))
     )
 
     soil_fit = {
@@ -244,8 +213,7 @@ def csp_options(
     }.get(soil, 0.45)
 
     infiltration_fit = min(
-        1.0,
-        max(0.0, infiltration) / 100.0
+        1.0, max(0.0, infiltration) / 100.0
     )
 
     groundwater_fit = (
@@ -266,31 +234,21 @@ def csp_options(
     )
 
     demand_coverage = min(
-        1.0,
-        harvest / max(annual_demand, 1)
+        1.0, harvest / max(annual_demand, 1)
     )
 
     surplus_ratio = max(
-        0.0,
-        harvest - annual_demand
+        0.0, harvest - annual_demand
     ) / max(harvest, 1)
-
-    peak_month = max(monthly) if monthly else 0
 
     for method in METHODS:
         for tank in TANKS:
             for filt in FILTERS:
 
-                cost = (
-                    method['base']
-                    + filt['cost']
-                    + tank * 2.8
-                )
+                cost = method['base'] + filt['cost'] + tank * 2.8
 
                 footprint = (
-                    method['space']
-                    + filt['space']
-                    + tank / 3500
+                    method['space'] + filt['space'] + tank / 3500
                 )
 
                 if method['kind'] == 'recharge':
@@ -321,23 +279,17 @@ def csp_options(
                         rejected[reason] += 1
                     continue
 
-                storage_fit = min(
-                    1.0,
-                    tank / max(target, 1)
-                )
+                storage_fit = min(1.0, tank / max(target, 1))
 
                 affordability = max(
-                    0,
-                    1 - cost / max(budget, 1)
+                    0, 1 - cost / max(budget, 1)
                 )
 
                 space_fit = max(
-                    0,
-                    1 - footprint / max(space, 0.1)
+                    0, 1 - footprint / max(space, 0.1)
                 )
 
                 if method['kind'] == 'storage':
-
                     strategy_fit = (
                         0.42 * demand_coverage
                         + 0.33 * storage_fit
@@ -345,7 +297,6 @@ def csp_options(
                     )
 
                 elif method['kind'] == 'recharge':
-
                     strategy_fit = (
                         0.62 * recharge_site_fit
                         + 0.23 * max(surplus_ratio, 0.25)
@@ -353,7 +304,6 @@ def csp_options(
                     )
 
                 else:
-
                     strategy_fit = (
                         0.42 * demand_coverage
                         + 0.28 * storage_fit
@@ -367,11 +317,7 @@ def csp_options(
                     + 0.10 * space_fit
                 )
 
-                usable = min(
-                    harvest,
-                    annual_demand,
-                    tank * 12
-                )
+                usable = min(harvest, annual_demand, tank * 12)
 
                 annual_savings = (
                     usable * tariff * water_fraction
@@ -382,10 +328,7 @@ def csp_options(
                 annual_maintenance = cost * 0.03
 
                 payback = (
-                    cost / max(
-                        annual_savings - annual_maintenance,
-                        1
-                    )
+                    cost / max(annual_savings - annual_maintenance, 1)
                     if annual_savings > annual_maintenance
                     else None
                 )
@@ -409,20 +352,14 @@ def csp_options(
                         if payback and payback < 100
                         else None
                     ),
-                    'recharge_site_score': round(
-                        recharge_site_fit * 100,
-                        1
-                    ),
+                    'recharge_site_score': round(recharge_site_fit * 100, 1),
                     'caveat': (
                         'Indicative planning estimate; '
                         'verify local rates and engineering design.'
                     )
                 })
 
-    feasible.sort(
-        key=lambda x: x['score'],
-        reverse=True
-    )
+    feasible.sort(key=lambda x: x['score'], reverse=True)
 
     return feasible, rejected, target
 
@@ -441,7 +378,7 @@ def index():
 
 
 # --------------------------------------------------
-# RAINFALL API
+# HISTORICAL RAINFALL API
 # --------------------------------------------------
 
 @app.route('/api/rainfall', methods=['POST'])
@@ -469,13 +406,11 @@ def rainfall():
     except Exception as e:
 
         app.logger.warning(
-            'Historical rainfall unavailable: %s',
-            str(e)
+            'Historical rainfall unavailable: %s', str(e)
         )
 
         vals = DEMO_RAINFALL.get(
-            loc,
-            DEMO_RAINFALL['Other']
+            loc, DEMO_RAINFALL['Other']
         )
 
         return jsonify({
@@ -483,28 +418,65 @@ def rainfall():
             'annual_mm': sum(vals),
             'source': (
                 'Built-in illustrative demo profile; '
-                'enter coordinates and retry to attempt '
-                'Open-Meteo historical data.'
+                'not measured local rainfall.'
             ),
             'verified_source': False
         })
 
 
 # --------------------------------------------------
-# LIVE WEATHER API WITH CACHING
+# FAST WEATHER API
 # --------------------------------------------------
 
+# In-memory cache. Successful responses are reused for 30 minutes.
 WEATHER_CACHE = {}
-WEATHER_ERROR_CACHE = {}
+WEATHER_CACHE_SECONDS = 1800
 
-WEATHER_CACHE_SECONDS = 600
-WEATHER_ERROR_CACHE_SECONDS = 60
+# Do not keep retrying a provider that has just rate-limited us.
+WEATHER_RETRY_AFTER = {}
+WEATHER_ERROR_COOLDOWN = 120
+
+
+def presentation_weather():
+
+    """
+    Clearly labelled illustrative values for presentations.
+    These are NOT live or location-measured weather observations.
+    """
+
+    today = date.today()
+
+    dates = [
+        (today + timedelta(days=i)).isoformat()
+        for i in range(7)
+    ]
+
+    return {
+        'source': 'RainWise AI presentation demo data (not live weather)',
+        'timezone': 'Asia/Kolkata',
+        'demo': True,
+        'current': {
+            'temperature_2m': 28,
+            'relative_humidity_2m': 65,
+            'precipitation': 0.0,
+            'rain': 0.0,
+            'showers': 0.0,
+            'weather_code': 2,
+            'wind_speed_10m': 12
+        },
+        'daily': {
+            'time': dates,
+            'precipitation_sum': [0.0, 1.2, 0.0, 2.5, 0.0, 0.5, 0.0],
+            'rain_sum': [0.0, 1.2, 0.0, 2.5, 0.0, 0.5, 0.0],
+            'precipitation_probability_max': [10, 30, 15, 45, 20, 25, 10],
+            'temperature_2m_max': [30, 29, 30, 28, 30, 29, 30],
+            'temperature_2m_min': [21, 21, 22, 21, 22, 21, 22]
+        }
+    }
 
 
 @app.route('/api/weather', methods=['POST'])
 def weather():
-
-    cache_key = None
 
     try:
         d = request.get_json(force=True)
@@ -513,56 +485,42 @@ def weather():
         lon = float(d['longitude'])
 
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-            return jsonify({
-                'error': 'Invalid coordinates.'
-            }), 400
+            return jsonify({'error': 'Invalid coordinates.'}), 400
 
-        # Round coordinates to avoid duplicate cache entries.
-        cache_key = (
-            round(lat, 3),
-            round(lon, 3)
-        )
-
+        key = (round(lat, 3), round(lon, 3))
         now = time.time()
 
-        # Return fresh successful cached data.
-        cached = WEATHER_CACHE.get(cache_key)
+        # 1. Return a fresh successful response immediately.
+        cached = WEATHER_CACHE.get(key)
 
         if cached and now - cached['time'] < WEATHER_CACHE_SECONDS:
-
             result = dict(cached['data'])
             result['cached'] = True
-
             return jsonify(result)
 
-        # Avoid repeatedly calling the provider after an error.
-        error_cached = WEATHER_ERROR_CACHE.get(cache_key)
+        # 2. If provider recently rate-limited us, do not wait for it again.
+        retry_time = WEATHER_RETRY_AFTER.get(key, 0)
 
-        if (
-            error_cached
-            and now - error_cached['time']
-            < WEATHER_ERROR_CACHE_SECONDS
-        ):
+        if now < retry_time:
 
-            # If previous successful weather data exists,
-            # return it instead of showing an error.
             if cached:
-
                 result = dict(cached['data'])
                 result['cached'] = True
                 result['stale'] = True
                 result['message'] = (
-                    'Showing previously fetched weather because '
-                    'the weather provider is temporarily unavailable.'
+                    'Previously fetched weather shown while provider '
+                    'rate limit cools down.'
                 )
-
                 return jsonify(result)
 
-            return jsonify({
-                'error': error_cached['message'],
-                'cached_error': True
-            }), error_cached['status']
+            result = presentation_weather()
+            result['message'] = (
+                'The live weather provider is rate-limiting requests. '
+                'Illustrative presentation data is shown instead.'
+            )
+            return jsonify(result)
 
+        # 3. Make a short-timeout request to Open-Meteo.
         params = urllib.parse.urlencode({
             'latitude': lat,
             'longitude': lon,
@@ -579,19 +537,14 @@ def weather():
             'timezone': 'auto'
         })
 
-        url = (
-            'https://api.open-meteo.com/v1/forecast?'
-            + params
-        )
+        url = 'https://api.open-meteo.com/v1/forecast?' + params
 
         req = urllib.request.Request(
             url,
-            headers={
-                'User-Agent': 'RainWiseAI/3.0'
-            }
+            headers={'User-Agent': 'RainWiseAI/3.0'}
         )
 
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with urllib.request.urlopen(req, timeout=5) as response:
             data = json.loads(response.read().decode())
 
         result = {
@@ -599,15 +552,16 @@ def weather():
             'timezone': data.get('timezone'),
             'current': data.get('current', {}),
             'daily': data.get('daily', {}),
-            'cached': False
+            'cached': False,
+            'demo': False
         }
 
-        WEATHER_CACHE[cache_key] = {
+        WEATHER_CACHE[key] = {
             'time': time.time(),
             'data': result
         }
 
-        WEATHER_ERROR_CACHE.pop(cache_key, None)
+        WEATHER_RETRY_AFTER.pop(key, None)
 
         return jsonify(result)
 
@@ -615,80 +569,55 @@ def weather():
 
         app.logger.warning(
             'Open-Meteo HTTP error: %s %s',
-            e.code,
-            e.reason
+            e.code, e.reason
         )
 
-        message = (
-            'Weather provider rate limit reached. '
-            'Please wait a minute and try again.'
-            if e.code == 429
-            else 'Weather provider returned an error.'
+        if e.code == 429:
+            WEATHER_RETRY_AFTER[key] = (
+                time.time() + WEATHER_ERROR_COOLDOWN
+            )
+
+        # Show last successful response if available.
+        cached = WEATHER_CACHE.get(key)
+
+        if cached:
+            result = dict(cached['data'])
+            result['cached'] = True
+            result['stale'] = True
+            result['message'] = (
+                'Showing previously fetched weather because '
+                'the live provider is temporarily unavailable.'
+            )
+            return jsonify(result)
+
+        # No previous response: return labelled presentation data.
+        result = presentation_weather()
+        result['message'] = (
+            'Live weather is temporarily unavailable. '
+            'Illustrative presentation data is displayed.'
         )
 
-        status = 429 if e.code == 429 else 502
+        return jsonify(result)
 
-        if cache_key is not None:
+    except (urllib.error.URLError, TimeoutError) as e:
 
-            WEATHER_ERROR_CACHE[cache_key] = {
-                'time': time.time(),
-                'message': message,
-                'status': status
-            }
+        app.logger.warning('Weather connection issue: %s', str(e))
 
-            # Use old successful data if available.
-            cached = WEATHER_CACHE.get(cache_key)
+        cached = WEATHER_CACHE.get(key)
 
-            if cached:
+        if cached:
+            result = dict(cached['data'])
+            result['cached'] = True
+            result['stale'] = True
+            return jsonify(result)
 
-                result = dict(cached['data'])
-                result['cached'] = True
-                result['stale'] = True
-                result['message'] = (
-                    'Showing previously fetched weather because '
-                    'the weather provider is temporarily unavailable.'
-                )
-
-                return jsonify(result)
-
-        return jsonify({
-            'error': message
-        }), status
-
-    except urllib.error.URLError as e:
-
-        app.logger.warning(
-            'Open-Meteo network error: %s',
-            str(e)
+        result = presentation_weather()
+        result['message'] = (
+            'Weather service could not be reached. '
+            'Illustrative presentation data is displayed.'
         )
 
-        message = (
-            'Could not connect to the weather provider. '
-            'Please try again later.'
-        )
-
-        if cache_key is not None:
-
-            WEATHER_ERROR_CACHE[cache_key] = {
-                'time': time.time(),
-                'message': message,
-                'status': 502
-            }
-
-            cached = WEATHER_CACHE.get(cache_key)
-
-            if cached:
-
-                result = dict(cached['data'])
-                result['cached'] = True
-                result['stale'] = True
-                result['message'] = message
-
-                return jsonify(result)
-
-        return jsonify({
-            'error': message
-        }), 502
+        return jsonify(result)
 
     except (KeyError, TypeError, ValueError):
 
@@ -698,26 +627,23 @@ def weather():
 
     except Exception as e:
 
-        app.logger.exception(
-            'Unexpected weather endpoint error: %s',
-            str(e)
+        app.logger.exception('Weather endpoint error: %s', str(e))
+
+        cached = WEATHER_CACHE.get(key)
+
+        if cached:
+            result = dict(cached['data'])
+            result['cached'] = True
+            result['stale'] = True
+            return jsonify(result)
+
+        result = presentation_weather()
+        result['message'] = (
+            'Live weather could not be fetched. '
+            'Illustrative presentation data is displayed.'
         )
 
-        if cache_key is not None:
-
-            cached = WEATHER_CACHE.get(cache_key)
-
-            if cached:
-
-                result = dict(cached['data'])
-                result['cached'] = True
-                result['stale'] = True
-
-                return jsonify(result)
-
-        return jsonify({
-            'error': 'Unable to fetch live weather. Please try again.'
-        }), 502
+        return jsonify(result)
 
 
 # --------------------------------------------------
@@ -730,9 +656,7 @@ def analyze():
     d = request.get_json(force=True)
 
     try:
-        location = str(
-            d.get('location', 'Bengaluru')
-        )[:100]
+        location = str(d.get('location', 'Bengaluru'))[:100]
 
         roof = float(d['roof_area'])
         occupants = int(d['occupants'])
@@ -742,8 +666,7 @@ def analyze():
         tariff = float(d.get('water_tariff', 0.05))
 
         runoff = RUNOFF.get(
-            d.get('roof_material', 'Concrete'),
-            0.7
+            d.get('roof_material', 'Concrete'), 0.7
         )
 
         monthly = [
@@ -751,8 +674,7 @@ def analyze():
             for x in d.get(
                 'monthly_rainfall',
                 DEMO_RAINFALL.get(
-                    location,
-                    DEMO_RAINFALL['Other']
+                    location, DEMO_RAINFALL['Other']
                 )
             )
         ]
@@ -762,42 +684,30 @@ def analyze():
             or any(x < 0 or x > 3000 for x in monthly)
         ):
             raise ValueError(
-                'Enter 12 valid monthly rainfall values '
-                'between 0 and 3000 mm.'
+                'Enter 12 valid monthly rainfall values between 0 and 3000 mm.'
             )
 
         soil = d.get('soil_type', 'unknown')
 
-        soil = (
-            soil
-            if soil in ('sandy', 'loam', 'unknown', 'clay', 'rock')
-            else 'unknown'
-        )
+        if soil not in ('sandy', 'loam', 'unknown', 'clay', 'rock'):
+            soil = 'unknown'
 
         gw = float(d.get('groundwater_depth', 10))
         infiltration = float(d.get('infiltration_rate', 10))
 
         if (
             min(roof, occupants, daily, space, budget) <= 0
-            or tariff < 0
-            or gw < 0
-            or infiltration < 0
+            or tariff < 0 or gw < 0 or infiltration < 0
         ):
             raise ValueError(
-                'Check that building, budget and site values '
-                'are valid positive numbers.'
+                'Check that building, budget and site values are valid positive numbers.'
             )
 
         if roof > 100000 or daily > 10000000:
-            raise ValueError(
-                'Please enter realistic building values.'
-            )
+            raise ValueError('Please enter realistic building values.')
 
     except (KeyError, TypeError, ValueError) as e:
-
-        return jsonify({
-            'error': str(e)
-        }), 400
+        return jsonify({'error': str(e)}), 400
 
     annual_rain = sum(monthly)
 
@@ -811,8 +721,7 @@ def analyze():
 
     coverage = (
         min(100, annual_yield / demand * 100)
-        if demand
-        else 0
+        if demand else 0
     )
 
     options, rejected, target = csp_options(
@@ -831,18 +740,15 @@ def analyze():
     best = options[0] if options else None
 
     storage_best = next(
-        (o for o in options if o['kind'] == 'storage'),
-        None
+        (o for o in options if o['kind'] == 'storage'), None
     )
 
     recharge_best = next(
-        (o for o in options if o['kind'] == 'recharge'),
-        None
+        (o for o in options if o['kind'] == 'recharge'), None
     )
 
     combined_best = next(
-        (o for o in options if o['kind'] == 'combined'),
-        None
+        (o for o in options if o['kind'] == 'combined'), None
     )
 
     recharge_status = (
@@ -909,20 +815,12 @@ def analyze():
     }
 
     with db() as c:
-
         c.execute(
             '''
             INSERT INTO assessments(
-                created_at,
-                location,
-                annual_rain,
-                harvest,
-                demand,
-                coverage,
-                recommendation,
-                score,
-                latitude,
-                longitude
+                created_at, location, annual_rain, harvest,
+                demand, coverage, recommendation, score,
+                latitude, longitude
             )
             VALUES(?,?,?,?,?,?,?,?,?,?)
             ''',
@@ -944,58 +842,46 @@ def analyze():
 
 
 # --------------------------------------------------
-# ASSESSMENT HISTORY API
+# HISTORY API
 # --------------------------------------------------
 
 @app.route('/api/history')
 def history():
 
     with db() as c:
-
         rows = c.execute(
             '''
-            SELECT
-                id,
-                created_at,
-                location,
-                harvest,
-                demand,
-                coverage,
-                recommendation,
-                score
+            SELECT id, created_at, location, harvest,
+                   demand, coverage, recommendation, score
             FROM assessments
             ORDER BY id DESC
             LIMIT 15
             '''
         ).fetchall()
 
-    return jsonify([
-        dict(r) for r in rows
-    ])
+    return jsonify([dict(r) for r in rows])
 
 
 # --------------------------------------------------
-# HEALTH CHECK API
+# HEALTH CHECK
 # --------------------------------------------------
 
 @app.route('/api/health')
 def health():
-
     return jsonify({
         'status': 'ok',
-        'version': '2.0',
+        'version': '2.1',
         'database': 'sqlite'
     })
 
 
 # --------------------------------------------------
-# INITIALIZE DATABASE AND START APP
+# START APPLICATION
 # --------------------------------------------------
 
 init_db()
 
 if __name__ == '__main__':
-
     app.run(
         host='0.0.0.0',
         port=int(os.environ.get('PORT', 5000)),
