@@ -151,49 +151,80 @@ WEATHER_CACHE_SECONDS = 600  # 10 minutes
 
 @app.route('/api/weather', methods=['POST'])
 def weather():
-
-@app.route('/api/weather', methods=['POST'])
-def weather():
-    """Fetch current conditions and a seven-day precipitation forecast from Open-Meteo."""
+    """Fetch and cache current weather and a seven-day forecast."""
     try:
-        d = request.get_json(silent=True) or {}
-
+        d = request.get_json(force=True)
         lat = float(d['latitude'])
         lon = float(d['longitude'])
 
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-            raise ValueError("Invalid latitude or longitude")
+            return jsonify({'error': 'Invalid coordinates.'}), 400
 
-        q = urllib.parse.urlencode({
+        # Round coordinates to avoid duplicate cache entries
+        cache_key = (round(lat, 3), round(lon, 3))
+        now = time.time()
+
+        # Return cached data if it is still fresh
+        cached = WEATHER_CACHE.get(cache_key)
+        if cached and now - cached['time'] < WEATHER_CACHE_SECONDS:
+            result = dict(cached['data'])
+            result['cached'] = True
+            return jsonify(result)
+
+        params = urllib.parse.urlencode({
             'latitude': lat,
             'longitude': lon,
-            'current': 'temperature_2m,relative_humidity_2m,precipitation,rain,showers,weather_code,wind_speed_10m',
-            'daily': 'precipitation_sum,rain_sum,precipitation_probability_max,temperature_2m_max,temperature_2m_min',
+            'current': (
+                'temperature_2m,relative_humidity_2m,precipitation,'
+                'rain,showers,weather_code,wind_speed_10m'
+            ),
+            'daily': (
+                'precipitation_sum,rain_sum,'
+                'precipitation_probability_max,'
+                'temperature_2m_max,temperature_2m_min'
+            ),
             'forecast_days': 7,
             'timezone': 'auto'
         })
 
-        url = 'https://api.open-meteo.com/v1/forecast?' + q
+        url = 'https://api.open-meteo.com/v1/forecast?' + params
+
         req = urllib.request.Request(
             url,
-            headers={'User-Agent': 'RainWiseAI/3.0 educational project'}
+            headers={'User-Agent': 'RainWiseAI/3.0'}
         )
 
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = json.loads(r.read().decode())
+        with urllib.request.urlopen(req, timeout=20) as response:
+            data = json.loads(response.read().decode())
 
-        return jsonify({
+        result = {
             'source': 'Open-Meteo Forecast API',
             'timezone': data.get('timezone'),
             'current': data.get('current', {}),
-            'daily': data.get('daily', {})
-        })
+            'daily': data.get('daily', {}),
+            'cached': False
+        }
 
-    except Exception:
-        app.logger.exception("RainWise AI live weather request failed")
-        return jsonify({
-            'error': 'Live weather could not be fetched. Please try again.'
-        }), 502
+        WEATHER_CACHE[cache_key] = {
+            'time': now,
+            'data': result
+        }
+
+        return jsonify(result)
+
+    except urllib.error.HTTPError as e:
+        print("Open-Meteo HTTP error:", e.code, e.reason)
+
+        if e.code == 429:
+            return jsonify({
+                'error': 'Weather provider rate limit reached. Please wait and try again.'
+            }), 429
+
+        return jsonify({'error': 'Weather provider returned an error.'}), 502
+
+    except Exception as e:
+        print("Weather endpoint error:", repr(e))
+        return jsonify({'error': 'Unable to fetch live weather. Please try again.'}), 502
 
 
 @app.route('/api/analyze',methods=['POST'])
