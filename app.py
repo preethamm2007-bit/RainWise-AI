@@ -412,11 +412,129 @@ def rainfall():
 # FAST WEATHER API
 # --------------------------------------------------
 
-# Successful responses are cached per rounded coordinate for 30 minutes.
+# Cache successful provider responses to reduce load on both services.
 WEATHER_CACHE = {}
 WEATHER_CACHE_SECONDS = 1800
 WEATHER_RETRY_AFTER = {}
-WEATHER_ERROR_COOLDOWN = 120
+WEATHER_ERROR_COOLDOWN = 600
+
+
+def fetch_met_norway_weather(lat, lon):
+    """Fetch and normalize a global forecast from MET Norway."""
+    params = urllib.parse.urlencode({'lat': lat, 'lon': lon})
+    url = 'https://api.met.no/weatherapi/locationforecast/2.0/compact?' + params
+    req = urllib.request.Request(
+        url,
+        headers={
+            'User-Agent': 'RainWiseAI/3.0 (https://github.com/preethamm2007-bit/RainWise-AI)',
+            'Accept': 'application/json'
+        }
+    )
+    with urllib.request.urlopen(req, timeout=10) as response:
+        payload = json.loads(response.read().decode())
+
+    series = payload.get('properties', {}).get('timeseries', [])
+    if not series:
+        raise ValueError('MET Norway returned an empty forecast.')
+
+    current_entry = series[0]
+    current_details = (
+        current_entry.get('data', {})
+        .get('instant', {})
+        .get('details', {})
+    )
+    current_period = current_entry.get('data', {}).get('next_1_hours', {})
+    current_period_details = current_period.get('details', {})
+
+    current = {
+        'temperature_2m': current_details.get('air_temperature'),
+        'relative_humidity_2m': current_details.get('relative_humidity'),
+        'wind_speed_10m': (
+            round(float(current_details['wind_speed']) * 3.6, 1)
+            if current_details.get('wind_speed') is not None else None
+        ),
+        'precipitation': current_period_details.get('precipitation_amount')
+    }
+
+    # Aggregate each forecast interval into its UTC calendar day.
+    daily_groups = {}
+    for item in series:
+        stamp = item.get('time', '')
+        if len(stamp) < 10:
+            continue
+        day = stamp[:10]
+        data = item.get('data', {})
+        instant = data.get('instant', {}).get('details', {})
+        period = (
+            data.get('next_1_hours')
+            or data.get('next_6_hours')
+            or data.get('next_12_hours')
+            or {}
+        )
+        details = period.get('details', {})
+        group = daily_groups.setdefault(day, {
+            'precipitation': 0.0,
+            'has_precipitation': False,
+            'probabilities': [],
+            'temperatures': []
+        })
+
+        amount = details.get('precipitation_amount')
+        if amount is not None:
+            group['precipitation'] += float(amount)
+            group['has_precipitation'] = True
+
+        probability = details.get('probability_of_precipitation')
+        if probability is not None:
+            group['probabilities'].append(float(probability))
+
+        for temp_key in ('air_temperature', 'air_temperature_max', 'air_temperature_min'):
+            value = instant.get(temp_key)
+            if value is not None:
+                group['temperatures'].append(float(value))
+        for temp_key in ('air_temperature_max', 'air_temperature_min'):
+            value = details.get(temp_key)
+            if value is not None:
+                group['temperatures'].append(float(value))
+
+    days = sorted(daily_groups)[:7]
+    if not days:
+        raise ValueError('MET Norway forecast contained no usable daily data.')
+
+    precipitation = []
+    probabilities = []
+    highs = []
+    lows = []
+    for day in days:
+        group = daily_groups[day]
+        precipitation.append(
+            round(group['precipitation'], 1)
+            if group['has_precipitation'] else None
+        )
+        probabilities.append(
+            round(max(group['probabilities']), 1)
+            if group['probabilities'] else None
+        )
+        temps = group['temperatures']
+        highs.append(round(max(temps), 1) if temps else None)
+        lows.append(round(min(temps), 1) if temps else None)
+
+    return {
+        'source': 'MET Norway Locationforecast API (backup provider)',
+        'timezone': 'UTC',
+        'current': current,
+        'daily': {
+            'time': days,
+            'precipitation_sum': precipitation,
+            'rain_sum': precipitation,
+            'precipitation_probability_max': probabilities,
+            'temperature_2m_max': highs,
+            'temperature_2m_min': lows
+        },
+        'cached': False,
+        'demo': False,
+        'provider': 'met.no'
+    }
 
 
 @app.route('/api/weather', methods=['POST'])
@@ -437,73 +555,75 @@ def weather():
             result['cached'] = True
             return jsonify(result)
 
-        if now < WEATHER_RETRY_AFTER.get(key, 0):
-            if cached:
-                result = dict(cached['data'])
-                result.update({'cached': True, 'stale': True})
+        errors = []
+
+        # Primary provider: Open-Meteo.
+        if now >= WEATHER_RETRY_AFTER.get(key, 0):
+            try:
+                params = urllib.parse.urlencode({
+                    'latitude': lat,
+                    'longitude': lon,
+                    'current': 'temperature_2m,relative_humidity_2m,precipitation,rain,showers,weather_code,wind_speed_10m',
+                    'daily': 'precipitation_sum,rain_sum,precipitation_probability_max,temperature_2m_max,temperature_2m_min',
+                    'forecast_days': 7,
+                    'timezone': 'auto'
+                })
+                req = urllib.request.Request(
+                    'https://api.open-meteo.com/v1/forecast?' + params,
+                    headers={'User-Agent': 'RainWiseAI/3.0'}
+                )
+                with urllib.request.urlopen(req, timeout=8) as response:
+                    data = json.loads(response.read().decode())
+
+                result = {
+                    'source': 'Open-Meteo Forecast API (primary provider)',
+                    'timezone': data.get('timezone'),
+                    'current': data.get('current', {}),
+                    'daily': data.get('daily', {}),
+                    'cached': False,
+                    'demo': False,
+                    'provider': 'open-meteo'
+                }
+                WEATHER_CACHE[key] = {'time': time.time(), 'data': result}
+                WEATHER_RETRY_AFTER.pop(key, None)
                 return jsonify(result)
-            return jsonify({
-                'error': 'Weather provider is temporarily rate-limiting requests. Please retry after a short wait.'
-            }), 503
+            except urllib.error.HTTPError as e:
+                errors.append('Open-Meteo HTTP ' + str(e.code))
+                app.logger.warning('Open-Meteo HTTP error: %s %s', e.code, e.reason)
+                if e.code == 429:
+                    WEATHER_RETRY_AFTER[key] = time.time() + WEATHER_ERROR_COOLDOWN
+            except Exception as e:
+                errors.append('Open-Meteo: ' + str(e))
+                app.logger.warning('Open-Meteo request failed: %s', str(e))
+        else:
+            errors.append('Open-Meteo cooling down after rate limit')
 
-        params = urllib.parse.urlencode({
-            'latitude': lat,
-            'longitude': lon,
-            'current': 'temperature_2m,relative_humidity_2m,precipitation,rain,showers,weather_code,wind_speed_10m',
-            'daily': 'precipitation_sum,rain_sum,precipitation_probability_max,temperature_2m_max,temperature_2m_min',
-            'forecast_days': 7,
-            'timezone': 'auto'
-        })
-        req = urllib.request.Request(
-            'https://api.open-meteo.com/v1/forecast?' + params,
-            headers={'User-Agent': 'RainWiseAI/3.0'}
-        )
-        with urllib.request.urlopen(req, timeout=8) as response:
-            data = json.loads(response.read().decode())
+        # Backup provider: MET Norway Locationforecast (global coverage).
+        try:
+            result = fetch_met_norway_weather(lat, lon)
+            WEATHER_CACHE[key] = {'time': time.time(), 'data': result}
+            return jsonify(result)
+        except Exception as e:
+            errors.append('MET Norway: ' + str(e))
+            app.logger.warning('MET Norway backup failed: %s', str(e))
 
-        result = {
-            'source': 'Open-Meteo Forecast API',
-            'timezone': data.get('timezone'),
-            'current': data.get('current', {}),
-            'daily': data.get('daily', {}),
-            'cached': False,
-            'demo': False
-        }
-        WEATHER_CACHE[key] = {'time': time.time(), 'data': result}
-        WEATHER_RETRY_AFTER.pop(key, None)
-        return jsonify(result)
-
-    except urllib.error.HTTPError as e:
-        app.logger.warning('Open-Meteo HTTP error: %s %s', e.code, e.reason)
-        if key is not None and e.code == 429:
-            WEATHER_RETRY_AFTER[key] = time.time() + WEATHER_ERROR_COOLDOWN
-        cached = WEATHER_CACHE.get(key) if key is not None else None
+        # If both providers fail, return only the last real successful response.
         if cached:
             result = dict(cached['data'])
             result.update({'cached': True, 'stale': True})
-            result['message'] = 'Showing the last successful weather response; live provider is temporarily unavailable.'
+            result['message'] = 'Both live providers are unavailable; showing the last successful forecast.'
             return jsonify(result)
-        return jsonify({'error': 'Live weather is temporarily unavailable. No demonstration values are substituted.'}), 503
 
-    except (urllib.error.URLError, TimeoutError) as e:
-        app.logger.warning('Weather connection issue: %s', str(e))
-        cached = WEATHER_CACHE.get(key) if key is not None else None
-        if cached:
-            result = dict(cached['data'])
-            result.update({'cached': True, 'stale': True})
-            return jsonify(result)
-        return jsonify({'error': 'Weather service could not be reached. Please retry later.'}), 503
+        app.logger.error('All weather providers failed for %s: %s', key, '; '.join(errors))
+        return jsonify({
+            'error': 'Both live weather providers are temporarily unavailable. Please retry later.',
+            'providers': ['Open-Meteo', 'MET Norway']
+        }), 503
 
     except (KeyError, TypeError, ValueError):
         return jsonify({'error': 'Please provide valid latitude and longitude.'}), 400
-
     except Exception:
         app.logger.exception('Weather endpoint error')
-        cached = WEATHER_CACHE.get(key) if key is not None else None
-        if cached:
-            result = dict(cached['data'])
-            result.update({'cached': True, 'stale': True})
-            return jsonify(result)
         return jsonify({'error': 'Live weather could not be fetched. Please retry later.'}), 503
 
 
