@@ -492,12 +492,14 @@ def fetch_met_norway_weather(lat, lon):
         raise ValueError('MET Norway returned an empty forecast.')
 
     current_entry = series[0]
-    current_details = (
-        current_entry.get('data', {})
-        .get('instant', {})
-        .get('details', {})
+    current_data = current_entry.get('data', {})
+    current_details = current_data.get('instant', {}).get('details', {})
+    current_period = (
+        current_data.get('next_1_hours')
+        or current_data.get('next_6_hours')
+        or current_data.get('next_12_hours')
+        or {}
     )
-    current_period = current_entry.get('data', {}).get('next_1_hours', {})
     current_period_details = current_period.get('details', {})
 
     current = {
@@ -510,7 +512,9 @@ def fetch_met_norway_weather(lat, lon):
         'precipitation': current_period_details.get('precipitation_amount')
     }
 
-    # Aggregate each forecast interval into its UTC calendar day.
+    # MET Norway provides precipitation for forecast intervals, not instants.
+    # Select one interval per timestamp for rainfall totals, but inspect every
+    # available interval for probability and descriptive weather symbols.
     daily_groups = {}
     for item in series:
         stamp = item.get('time', '')
@@ -519,46 +523,54 @@ def fetch_met_norway_weather(lat, lon):
         day = stamp[:10]
         data = item.get('data', {})
         instant = data.get('instant', {}).get('details', {})
-        period = (
+        group = daily_groups.setdefault(day, {
+            'precipitation': 0.0,
+            'has_precipitation': False,
+            'probabilities': [],
+            'temperatures': [],
+            'symbols': []
+        })
+
+        chosen_period = (
             data.get('next_1_hours')
             or data.get('next_6_hours')
             or data.get('next_12_hours')
             or {}
         )
-        details = period.get('details', {})
-        group = daily_groups.setdefault(day, {
-            'precipitation': 0.0,
-            'has_precipitation': False,
-            'probabilities': [],
-            'temperatures': []
-        })
-
-        amount = details.get('precipitation_amount')
+        chosen_details = chosen_period.get('details', {})
+        amount = chosen_details.get('precipitation_amount')
         if amount is not None:
             group['precipitation'] += float(amount)
             group['has_precipitation'] = True
 
-        probability = details.get('probability_of_precipitation')
-        if probability is not None:
-            group['probabilities'].append(float(probability))
+        for period_name in ('next_1_hours', 'next_6_hours', 'next_12_hours'):
+            period = data.get(period_name) or {}
+            details = period.get('details', {})
+            probability = details.get('probability_of_precipitation')
+            if probability is not None:
+                group['probabilities'].append(float(probability))
+            symbol = period.get('summary', {}).get('symbol_code')
+            if symbol and symbol not in group['symbols']:
+                group['symbols'].append(symbol)
 
-        for temp_key in ('air_temperature', 'air_temperature_max', 'air_temperature_min'):
-            value = instant.get(temp_key)
-            if value is not None:
-                group['temperatures'].append(float(value))
+        temperature = instant.get('air_temperature')
+        if temperature is not None:
+            group['temperatures'].append(float(temperature))
+
         for temp_key in ('air_temperature_max', 'air_temperature_min'):
-            value = details.get(temp_key)
+            value = chosen_details.get(temp_key)
             if value is not None:
                 group['temperatures'].append(float(value))
 
     days = sorted(daily_groups)[:7]
-    if not days:
-        raise ValueError('MET Norway forecast contained no usable daily data.')
+    if len(days) < 7:
+        raise ValueError('MET Norway returned fewer than seven forecast days.')
 
     precipitation = []
     probabilities = []
     highs = []
     lows = []
+    symbols = []
     for day in days:
         group = daily_groups[day]
         precipitation.append(
@@ -572,6 +584,7 @@ def fetch_met_norway_weather(lat, lon):
         temps = group['temperatures']
         highs.append(round(max(temps), 1) if temps else None)
         lows.append(round(min(temps), 1) if temps else None)
+        symbols.append(group['symbols'][0] if group['symbols'] else None)
 
     return {
         'source': 'MET Norway Locationforecast API (backup provider)',
@@ -583,7 +596,8 @@ def fetch_met_norway_weather(lat, lon):
             'rain_sum': precipitation,
             'precipitation_probability_max': probabilities,
             'temperature_2m_max': highs,
-            'temperature_2m_min': lows
+            'temperature_2m_min': lows,
+            'weather_code': symbols
         },
         'cached': False,
         'demo': False,
