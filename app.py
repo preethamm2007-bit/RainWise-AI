@@ -115,7 +115,6 @@ RAINFALL_CACHE = {}
 RAINFALL_CACHE_SECONDS = 21600  # 6 hours
 
 def monthly_rainfall(lat, lon):
-
     cache_key = (round(float(lat), 3), round(float(lon), 3))
     cached = RAINFALL_CACHE.get(cache_key)
     if cached and time.time() - cached['time'] < RAINFALL_CACHE_SECONDS:
@@ -124,60 +123,115 @@ def monthly_rainfall(lat, lon):
     end = date.today() - timedelta(days=6)
     start = end - timedelta(days=365 * 5)
 
-    q = urllib.parse.urlencode({
-        'latitude': lat,
+    # Primary historical source: Open-Meteo archive.
+    open_meteo_error = None
+    try:
+        q = urllib.parse.urlencode({
+            'latitude': lat,
+            'longitude': lon,
+            'start_date': start.isoformat(),
+            'end_date': end.isoformat(),
+            'daily': 'precipitation_sum',
+            'timezone': 'auto'
+        })
+        req = urllib.request.Request(
+            'https://archive-api.open-meteo.com/v1/archive?' + q,
+            headers={'User-Agent': 'RainWiseAI/3.0'}
+        )
+        with urllib.request.urlopen(req, timeout=12) as response:
+            data = json.loads(response.read().decode())
+
+        dates = data.get('daily', {}).get('time', [])
+        vals = data.get('daily', {}).get('precipitation_sum', [])
+        buckets = {}
+        for ds, value in zip(dates, vals):
+            if value is None:
+                continue
+            y, m = map(int, ds[:7].split('-'))
+            buckets.setdefault((y, m), 0.0)
+            buckets[(y, m)] += float(value)
+
+        sums = [0.0] * 12
+        years = [0] * 12
+        for (year, month), value in buckets.items():
+            sums[month - 1] += value
+            years[month - 1] += 1
+
+        if all(years):
+            monthly = [round(sums[i] / years[i], 1) for i in range(12)]
+            year_count = len(set(year for year, month in buckets))
+            source = (
+                f'Open-Meteo historical archive (reanalysis): average monthly totals '
+                f'across {year_count} available years; modelled grid data, not a local rain-gauge reading'
+            )
+            RAINFALL_CACHE[cache_key] = {
+                'time': time.time(), 'monthly': monthly, 'source': source
+            }
+            return monthly, source
+        open_meteo_error = 'Open-Meteo returned incomplete monthly coverage.'
+    except Exception as e:
+        open_meteo_error = str(e)
+        app.logger.warning('Open-Meteo historical rainfall failed: %s', open_meteo_error)
+
+    # Backup historical source: NASA POWER daily corrected precipitation.
+    # PRECTOTCORR is a gridded precipitation estimate in mm/day.
+    nasa_start = start.strftime('%Y%m%d')
+    nasa_end = end.strftime('%Y%m%d')
+    nasa_q = urllib.parse.urlencode({
+        'parameters': 'PRECTOTCORR',
+        'community': 'RE',
         'longitude': lon,
-        'start_date': start.isoformat(),
-        'end_date': end.isoformat(),
-        'daily': 'precipitation_sum',
-        'timezone': 'auto'
+        'latitude': lat,
+        'start': nasa_start,
+        'end': nasa_end,
+        'format': 'JSON'
     })
-
-    url = 'https://archive-api.open-meteo.com/v1/archive?' + q
-
-    req = urllib.request.Request(
-        url,
+    nasa_url = (
+        'https://power.larc.nasa.gov/api/temporal/daily/point?' + nasa_q
+    )
+    nasa_req = urllib.request.Request(
+        nasa_url,
         headers={'User-Agent': 'RainWiseAI/3.0'}
     )
+    with urllib.request.urlopen(nasa_req, timeout=25) as response:
+        nasa_data = json.loads(response.read().decode())
 
-    with urllib.request.urlopen(req, timeout=8) as r:
-        data = json.loads(r.read().decode())
-
-    dates = data.get('daily', {}).get('time', [])
-    vals = data.get('daily', {}).get('precipitation_sum', [])
-
-    buckets = {}
-
-    for ds, value in zip(dates, vals):
-        if value is None:
-            continue
-
-        y, m = map(int, ds[:7].split('-'))
-        buckets.setdefault((y, m), 0.0)
-        buckets[(y, m)] += float(value)
-
-    sums = [0.0] * 12
-    years = [0] * 12
-
-    for (y, m), value in buckets.items():
-        sums[m - 1] += value
-        years[m - 1] += 1
-
-    if not all(years):
-        raise ValueError('Incomplete historical rainfall response')
-
-    monthly = [
-        round(sums[i] / years[i], 1)
-        for i in range(12)
-    ]
-
-    year_count = len(set(y for y, m in buckets))
-
-    source = (
-        f'Open-Meteo historical archive (reanalysis): average monthly totals '
-        f'across {year_count} available years; modelled grid data, not a local rain-gauge reading'
+    parameter_data = (
+        nasa_data.get('properties', {})
+        .get('parameter', {})
+        .get('PRECTOTCORR', {})
     )
-    RAINFALL_CACHE[cache_key] = {'time': time.time(), 'monthly': monthly, 'source': source}
+    nasa_buckets = {}
+    for stamp, value in parameter_data.items():
+        if value is None or float(value) < 0:
+            continue
+        year, month = int(stamp[:4]), int(stamp[4:6])
+        nasa_buckets.setdefault((year, month), 0.0)
+        nasa_buckets[(year, month)] += float(value)
+
+    nasa_sums = [0.0] * 12
+    nasa_years = [0] * 12
+    for (year, month), value in nasa_buckets.items():
+        nasa_sums[month - 1] += value
+        nasa_years[month - 1] += 1
+
+    if not all(nasa_years):
+        raise ValueError(
+            'Both historical sources returned incomplete data. '
+            f'Open-Meteo: {open_meteo_error}'
+        )
+
+    monthly = [round(nasa_sums[i] / nasa_years[i], 1) for i in range(12)]
+    year_count = len(set(year for year, month in nasa_buckets))
+    source = (
+        f'NASA POWER PRECTOTCORR daily data: average monthly totals '
+        f'across {year_count} available years; gridded satellite/reanalysis estimate, '
+        'not a local rain-gauge reading'
+    )
+    RAINFALL_CACHE[cache_key] = {
+        'time': time.time(), 'monthly': monthly, 'source': source
+    }
+    app.logger.info('Historical rainfall served by NASA POWER backup for %s', cache_key)
     return monthly, source
 
 
