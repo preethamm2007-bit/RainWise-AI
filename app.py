@@ -145,26 +145,50 @@ def rainfall():
 
 
 
+
 @app.route('/api/weather', methods=['POST'])
 def weather():
     """Fetch current conditions and a seven-day precipitation forecast from Open-Meteo."""
-    d=request.get_json(force=True)
     try:
-        lat=float(d['latitude']); lon=float(d['longitude'])
-        if not (-90<=lat<=90 and -180<=lon<=180): raise ValueError()
-        q=urllib.parse.urlencode({
-            'latitude':lat,'longitude':lon,
-            'current':'temperature_2m,relative_humidity_2m,precipitation,rain,showers,weather_code,wind_speed_10m',
-            'daily':'precipitation_sum,rain_sum,precipitation_probability_max,temperature_2m_max,temperature_2m_min',
-            'forecast_days':7,'timezone':'auto'
+        d = request.get_json(silent=True) or {}
+
+        lat = float(d['latitude'])
+        lon = float(d['longitude'])
+
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError("Invalid latitude or longitude")
+
+        q = urllib.parse.urlencode({
+            'latitude': lat,
+            'longitude': lon,
+            'current': 'temperature_2m,relative_humidity_2m,precipitation,rain,showers,weather_code,wind_speed_10m',
+            'daily': 'precipitation_sum,rain_sum,precipitation_probability_max,temperature_2m_max,temperature_2m_min',
+            'forecast_days': 7,
+            'timezone': 'auto'
         })
-        url='https://api.open-meteo.com/v1/forecast?'+q
-        req=urllib.request.Request(url,headers={'User-Agent':'RainWiseAI/3.0 educational project'})
-        with urllib.request.urlopen(req,timeout=12) as r: data=json.loads(r.read().decode())
-        return jsonify({'source':'Open-Meteo Forecast API','timezone':data.get('timezone'),
-                        'current':data.get('current',{}),'daily':data.get('daily',{})})
-    except Exception as e:
-        return jsonify({'error':'Live weather could not be fetched. Check internet and coordinates, then retry.'}),502
+
+        url = 'https://api.open-meteo.com/v1/forecast?' + q
+        req = urllib.request.Request(
+            url,
+            headers={'User-Agent': 'RainWiseAI/3.0 educational project'}
+        )
+
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode())
+
+        return jsonify({
+            'source': 'Open-Meteo Forecast API',
+            'timezone': data.get('timezone'),
+            'current': data.get('current', {}),
+            'daily': data.get('daily', {})
+        })
+
+    except Exception:
+        app.logger.exception("RainWise AI live weather request failed")
+        return jsonify({
+            'error': 'Live weather could not be fetched. Please try again.'
+        }), 502
+
 
 @app.route('/api/analyze',methods=['POST'])
 def analyze():
