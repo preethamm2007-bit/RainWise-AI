@@ -17,15 +17,7 @@ DB_PATH = os.environ.get(
     os.path.join(os.path.dirname(__file__), 'rainwise.db')
 )
 
-DEMO_RAINFALL = {
-    'Bengaluru': [2, 7, 18, 48, 108, 108, 113, 137, 187, 168, 48, 11],
-    'Chennai': [25, 12, 14, 22, 45, 55, 102, 140, 160, 280, 350, 140],
-    'Mumbai': [1, 1, 0, 1, 12, 523, 800, 530, 350, 90, 20, 5],
-    'Delhi': [20, 20, 15, 10, 20, 80, 210, 230, 120, 15, 5, 10],
-    'Hyderabad': [5, 8, 15, 20, 35, 110, 170, 180, 160, 90, 25, 8],
-    'Kochi': [22, 25, 45, 120, 280, 650, 550, 350, 300, 300, 150, 45],
-    'Other': [5, 10, 20, 40, 80, 120, 140, 130, 110, 80, 30, 10]
-}
+AVAILABLE_LOCATIONS = ['Bengaluru', 'Chennai', 'Mumbai', 'Delhi', 'Hyderabad', 'Kochi', 'Other']
 
 RUNOFF = {
     'Concrete': 0.85,
@@ -119,7 +111,15 @@ def init_db():
 # HISTORICAL RAINFALL
 # --------------------------------------------------
 
+RAINFALL_CACHE = {}
+RAINFALL_CACHE_SECONDS = 21600  # 6 hours
+
 def monthly_rainfall(lat, lon):
+
+    cache_key = (round(float(lat), 3), round(float(lon), 3))
+    cached = RAINFALL_CACHE.get(cache_key)
+    if cached and time.time() - cached['time'] < RAINFALL_CACHE_SECONDS:
+        return cached['monthly'], cached['source']
 
     end = date.today() - timedelta(days=6)
     start = end - timedelta(days=365 * 5)
@@ -173,10 +173,12 @@ def monthly_rainfall(lat, lon):
 
     year_count = len(set(y for y, m in buckets))
 
-    return monthly, (
-        f'Open-Meteo historical archive: average monthly totals '
-        f'across {year_count} available years'
+    source = (
+        f'Open-Meteo historical archive (reanalysis): average monthly totals '
+        f'across {year_count} available years; modelled grid data, not a local rain-gauge reading'
     )
+    RAINFALL_CACHE[cache_key] = {'time': time.time(), 'monthly': monthly, 'source': source}
+    return monthly, source
 
 
 # --------------------------------------------------
@@ -372,7 +374,7 @@ def csp_options(
 def index():
     return render_template(
         'index.html',
-        locations=list(DEMO_RAINFALL.keys()),
+        locations=AVAILABLE_LOCATIONS,
         months=MONTHS
     )
 
@@ -383,168 +385,80 @@ def index():
 
 @app.route('/api/rainfall', methods=['POST'])
 def rainfall():
-
-    d = request.get_json(force=True)
-    loc = d.get('location', 'Bengaluru')
-
     try:
+        d = request.get_json(force=True) or {}
         lat = float(d['latitude'])
         lon = float(d['longitude'])
-
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-            raise ValueError('Invalid coordinates')
-
+            return jsonify({'error': 'Invalid coordinates.'}), 400
         vals, source = monthly_rainfall(lat, lon)
-
         return jsonify({
             'monthly_mm': vals,
             'annual_mm': round(sum(vals), 1),
             'source': source,
             'verified_source': True
         })
-
+    except (KeyError, TypeError, ValueError) as e:
+        return jsonify({'error': 'Please provide valid latitude and longitude.'}), 400
     except Exception as e:
-
-        app.logger.warning(
-            'Historical rainfall unavailable: %s', str(e)
-        )
-
-        vals = DEMO_RAINFALL.get(
-            loc, DEMO_RAINFALL['Other']
-        )
-
+        app.logger.warning('Historical rainfall unavailable: %s', str(e))
         return jsonify({
-            'monthly_mm': vals,
-            'annual_mm': sum(vals),
-            'source': (
-                'Built-in illustrative demo profile; '
-                'not measured local rainfall.'
-            ),
+            'error': 'Historical rainfall is temporarily unavailable. Please try again later.',
             'verified_source': False
-        })
+        }), 503
 
 
 # --------------------------------------------------
 # FAST WEATHER API
 # --------------------------------------------------
 
-# In-memory cache. Successful responses are reused for 30 minutes.
+# Successful responses are cached per rounded coordinate for 30 minutes.
 WEATHER_CACHE = {}
 WEATHER_CACHE_SECONDS = 1800
-
-# Do not keep retrying a provider that has just rate-limited us.
 WEATHER_RETRY_AFTER = {}
 WEATHER_ERROR_COOLDOWN = 120
 
 
-def presentation_weather():
-
-    """
-    Clearly labelled illustrative values for presentations.
-    These are NOT live or location-measured weather observations.
-    """
-
-    today = date.today()
-
-    dates = [
-        (today + timedelta(days=i)).isoformat()
-        for i in range(7)
-    ]
-
-    return {
-        'source': 'RainWise AI presentation demo data (not live weather)',
-        'timezone': 'Asia/Kolkata',
-        'demo': True,
-        'current': {
-            'temperature_2m': 28,
-            'relative_humidity_2m': 65,
-            'precipitation': 0.0,
-            'rain': 0.0,
-            'showers': 0.0,
-            'weather_code': 2,
-            'wind_speed_10m': 12
-        },
-        'daily': {
-            'time': dates,
-            'precipitation_sum': [0.0, 1.2, 0.0, 2.5, 0.0, 0.5, 0.0],
-            'rain_sum': [0.0, 1.2, 0.0, 2.5, 0.0, 0.5, 0.0],
-            'precipitation_probability_max': [10, 30, 15, 45, 20, 25, 10],
-            'temperature_2m_max': [30, 29, 30, 28, 30, 29, 30],
-            'temperature_2m_min': [21, 21, 22, 21, 22, 21, 22]
-        }
-    }
-
-
 @app.route('/api/weather', methods=['POST'])
 def weather():
-
+    key = None
     try:
-        d = request.get_json(force=True)
-
+        d = request.get_json(force=True) or {}
         lat = float(d['latitude'])
         lon = float(d['longitude'])
-
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             return jsonify({'error': 'Invalid coordinates.'}), 400
 
         key = (round(lat, 3), round(lon, 3))
         now = time.time()
-
-        # 1. Return a fresh successful response immediately.
         cached = WEATHER_CACHE.get(key)
-
         if cached and now - cached['time'] < WEATHER_CACHE_SECONDS:
             result = dict(cached['data'])
             result['cached'] = True
             return jsonify(result)
 
-        # 2. If provider recently rate-limited us, do not wait for it again.
-        retry_time = WEATHER_RETRY_AFTER.get(key, 0)
-
-        if now < retry_time:
-
+        if now < WEATHER_RETRY_AFTER.get(key, 0):
             if cached:
                 result = dict(cached['data'])
-                result['cached'] = True
-                result['stale'] = True
-                result['message'] = (
-                    'Previously fetched weather shown while provider '
-                    'rate limit cools down.'
-                )
+                result.update({'cached': True, 'stale': True})
                 return jsonify(result)
+            return jsonify({
+                'error': 'Weather provider is temporarily rate-limiting requests. Please retry after a short wait.'
+            }), 503
 
-            result = presentation_weather()
-            result['message'] = (
-                'The live weather provider is rate-limiting requests. '
-                'Illustrative presentation data is shown instead.'
-            )
-            return jsonify(result)
-
-        # 3. Make a short-timeout request to Open-Meteo.
         params = urllib.parse.urlencode({
             'latitude': lat,
             'longitude': lon,
-            'current': (
-                'temperature_2m,relative_humidity_2m,precipitation,'
-                'rain,showers,weather_code,wind_speed_10m'
-            ),
-            'daily': (
-                'precipitation_sum,rain_sum,'
-                'precipitation_probability_max,'
-                'temperature_2m_max,temperature_2m_min'
-            ),
+            'current': 'temperature_2m,relative_humidity_2m,precipitation,rain,showers,weather_code,wind_speed_10m',
+            'daily': 'precipitation_sum,rain_sum,precipitation_probability_max,temperature_2m_max,temperature_2m_min',
             'forecast_days': 7,
             'timezone': 'auto'
         })
-
-        url = 'https://api.open-meteo.com/v1/forecast?' + params
-
         req = urllib.request.Request(
-            url,
+            'https://api.open-meteo.com/v1/forecast?' + params,
             headers={'User-Agent': 'RainWiseAI/3.0'}
         )
-
-        with urllib.request.urlopen(req, timeout=5) as response:
+        with urllib.request.urlopen(req, timeout=8) as response:
             data = json.loads(response.read().decode())
 
         result = {
@@ -555,95 +469,42 @@ def weather():
             'cached': False,
             'demo': False
         }
-
-        WEATHER_CACHE[key] = {
-            'time': time.time(),
-            'data': result
-        }
-
+        WEATHER_CACHE[key] = {'time': time.time(), 'data': result}
         WEATHER_RETRY_AFTER.pop(key, None)
-
         return jsonify(result)
 
     except urllib.error.HTTPError as e:
-
-        app.logger.warning(
-            'Open-Meteo HTTP error: %s %s',
-            e.code, e.reason
-        )
-
-        if e.code == 429:
-            WEATHER_RETRY_AFTER[key] = (
-                time.time() + WEATHER_ERROR_COOLDOWN
-            )
-
-        # Show last successful response if available.
-        cached = WEATHER_CACHE.get(key)
-
+        app.logger.warning('Open-Meteo HTTP error: %s %s', e.code, e.reason)
+        if key is not None and e.code == 429:
+            WEATHER_RETRY_AFTER[key] = time.time() + WEATHER_ERROR_COOLDOWN
+        cached = WEATHER_CACHE.get(key) if key is not None else None
         if cached:
             result = dict(cached['data'])
-            result['cached'] = True
-            result['stale'] = True
-            result['message'] = (
-                'Showing previously fetched weather because '
-                'the live provider is temporarily unavailable.'
-            )
+            result.update({'cached': True, 'stale': True})
+            result['message'] = 'Showing the last successful weather response; live provider is temporarily unavailable.'
             return jsonify(result)
-
-        # No previous response: return labelled presentation data.
-        result = presentation_weather()
-        result['message'] = (
-            'Live weather is temporarily unavailable. '
-            'Illustrative presentation data is displayed.'
-        )
-
-        return jsonify(result)
+        return jsonify({'error': 'Live weather is temporarily unavailable. No demonstration values are substituted.'}), 503
 
     except (urllib.error.URLError, TimeoutError) as e:
-
         app.logger.warning('Weather connection issue: %s', str(e))
-
-        cached = WEATHER_CACHE.get(key)
-
+        cached = WEATHER_CACHE.get(key) if key is not None else None
         if cached:
             result = dict(cached['data'])
-            result['cached'] = True
-            result['stale'] = True
+            result.update({'cached': True, 'stale': True})
             return jsonify(result)
-
-        result = presentation_weather()
-        result['message'] = (
-            'Weather service could not be reached. '
-            'Illustrative presentation data is displayed.'
-        )
-
-        return jsonify(result)
+        return jsonify({'error': 'Weather service could not be reached. Please retry later.'}), 503
 
     except (KeyError, TypeError, ValueError):
+        return jsonify({'error': 'Please provide valid latitude and longitude.'}), 400
 
-        return jsonify({
-            'error': 'Please provide valid latitude and longitude.'
-        }), 400
-
-    except Exception as e:
-
-        app.logger.exception('Weather endpoint error: %s', str(e))
-
-        cached = WEATHER_CACHE.get(key)
-
+    except Exception:
+        app.logger.exception('Weather endpoint error')
+        cached = WEATHER_CACHE.get(key) if key is not None else None
         if cached:
             result = dict(cached['data'])
-            result['cached'] = True
-            result['stale'] = True
+            result.update({'cached': True, 'stale': True})
             return jsonify(result)
-
-        result = presentation_weather()
-        result['message'] = (
-            'Live weather could not be fetched. '
-            'Illustrative presentation data is displayed.'
-        )
-
-        return jsonify(result)
+        return jsonify({'error': 'Live weather could not be fetched. Please retry later.'}), 503
 
 
 # --------------------------------------------------
@@ -656,7 +517,10 @@ def analyze():
     d = request.get_json(force=True)
 
     try:
-        location = str(d.get('location', 'Bengaluru'))[:100]
+        location = str(d.get('location', ''))[:100]
+
+        if d.get('rainfall_verified') is not True:
+            return jsonify({'error': 'Fetch verified historical rainfall for the selected coordinates before running the assessment.'}), 400
 
         roof = float(d['roof_area'])
         occupants = int(d['occupants'])
@@ -671,12 +535,7 @@ def analyze():
 
         monthly = [
             float(x)
-            for x in d.get(
-                'monthly_rainfall',
-                DEMO_RAINFALL.get(
-                    location, DEMO_RAINFALL['Other']
-                )
-            )
+            for x in d['monthly_rainfall']
         ]
 
         if (
@@ -802,7 +661,7 @@ def analyze():
 
         'data_warning': (
             'Rainfall accuracy depends on the selected source. '
-            'If using demo values, results are illustrative, not site measurements.'
+            'Rainfall is based on Open-Meteo historical reanalysis and is modelled grid data, not a local rain-gauge measurement.'
         ),
 
         'algorithm': (
