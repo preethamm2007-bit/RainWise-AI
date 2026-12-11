@@ -1,7 +1,8 @@
 from flask import Flask, render_template, request, jsonify, make_response
 import sqlite3, json, os, math, urllib.request, urllib.parse
 from datetime import date, timedelta, datetime
-
+import time
+import urllib.error
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024
 DB_PATH = os.environ.get('DB_PATH', os.path.join(os.path.dirname(__file__), 'rainwise.db'))
@@ -144,7 +145,12 @@ def rainfall():
         return jsonify({'monthly_mm':vals,'annual_mm':sum(vals),'source':'Built-in illustrative demo profile; enter coordinates and retry to attempt Open-Meteo historical data.','verified_source':False})
 
 
+WEATHER_CACHE = {}
+WEATHER_CACHE_SECONDS = 600  # 10 minutes
 
+
+@app.route('/api/weather', methods=['POST'])
+def weather():
 
 @app.route('/api/weather', methods=['POST'])
 def weather():
