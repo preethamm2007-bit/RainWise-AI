@@ -1,0 +1,1 @@
+Run the five scenario checks with: python -m pip install pytest && python -m pytest -q
